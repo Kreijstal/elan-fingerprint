@@ -83,12 +83,32 @@ test_print_deserialize_raw (void)
   g_assert_cmpstr (fp_print_get_username (print), ==, "test-user");
 }
 
+static void
+test_print_deserialize_unknown_type (void)
+{
+  g_autoptr(FpPrint) print = NULL;
+  g_autoptr(GError) error = NULL;
+  g_autofree guchar *data = NULL;
+  gsize length;
+
+  data = serialize_test_print (G_MAXINT32, &length);
+
+  g_test_expect_message ("libfprint-print", G_LOG_LEVEL_WARNING,
+                         "Invalid print type: *");
+  print = fp_print_deserialize (data, length, &error);
+  g_test_assert_expected_messages ();
+
+  g_assert_null (print);
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+}
+
 int
 main (int argc, char *argv[])
 {
   g_test_init (&argc, &argv, NULL);
 
   g_test_add_func ("/print/deserialize/raw", test_print_deserialize_raw);
+  g_test_add_func ("/print/deserialize/unknown-type", test_print_deserialize_unknown_type);
 
   return g_test_run ();
 }
