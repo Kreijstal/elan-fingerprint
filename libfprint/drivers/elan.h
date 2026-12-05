@@ -44,14 +44,24 @@
 #define ELAN_CALIBRATION_MAX_DELTA 500
 
 /* times to retry reading calibration status during one session
- * generally prevents calibration from looping indefinitely */
-#define ELAN_DEFAULT_CALIBRATION_ATTEMPTS 10
+ * generally prevents calibration from looping indefinitely.
+ * Raised from 10: on the 04f3:0c4f the calibration mean often takes many
+ * polls (~50 ms each) to settle, and the stock limit made calibration fail
+ * spuriously. Stored in an unsigned char, so 255 is the hard maximum. */
+#define ELAN_DEFAULT_CALIBRATION_ATTEMPTS 200
 #define ELAN_CALIBRATION_ATTEMPTS(dev_type) \
   ((dev_type) == ELAN_0C58 ? 30 : ELAN_DEFAULT_CALIBRATION_ATTEMPTS)
 
 /* min and max frames in a capture */
-#define ELAN_MIN_FRAMES 7
-#define ELAN_MAX_FRAMES 30
+#define ELAN_MIN_FRAMES 14
+#define ELAN_MAX_FRAMES 100
+
+/* stitched strips smaller than this are rejected as "too short" */
+#define ELAN_MIN_STRIP_HEIGHT 120
+#define ELAN_MIN_STRIP_WIDTH 60
+
+/* minimum number of local features a strip must yield to be usable */
+#define ELAN_MIN_FEATURES 20
 
 /* crop frames to this height to improve stitching */
 #define ELAN_MAX_FRAME_HEIGHT 50

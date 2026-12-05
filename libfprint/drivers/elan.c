@@ -38,8 +38,17 @@
 
 #define FP_COMPONENT "elan"
 
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
 #include "drivers_api.h"
 #include "elan.h"
+#include "elan_sift.h"
+#include "elan_stitch.h"
 
 static unsigned char
 elan_get_pixel (struct fpi_frame_asmbl_ctx *ctx,
@@ -77,6 +86,7 @@ struct _FpiDeviceElan
   gboolean        deactivating;
   unsigned char  *last_read;
   unsigned char   calib_atts_left;
+  unsigned char   prescan_retries;
   unsigned char   calib_status;
   unsigned short *background;
   unsigned char   frame_width;
@@ -103,6 +113,7 @@ elan_dev_reset_state (FpiDeviceElan *elandev)
   elandev->cmd_timeout = ELAN_CMD_TIMEOUT;
 
   elandev->calib_status = 0;
+  elandev->prescan_retries = 0;
 
   g_free (elandev->last_read);
   elandev->last_read = NULL;
@@ -225,6 +236,43 @@ elan_save_img_frame (FpiDeviceElan *elandev)
       return -1;
     }
 
+  /* DEBUG (opt-in): ELAN_DUMP_DIR=<dir> writes every background-subtracted
+   * raw frame as <dir>/sNNN-fNNNN-WxH.u16 so stitching/matching can be
+   * iterated on offline (see tools/).  These files are BIOMETRIC DATA: they
+   * are created 0600 and must never be published or committed.  Never set
+   * this variable for a system service such as fprintd. */
+  {
+    static unsigned long dump_idx = 0;
+    static gint64 last_us = 0;
+    static unsigned long swipe_no = 0;
+    const char *dd = g_getenv ("ELAN_DUMP_DIR");
+    if (dd)
+      {
+        gint64 now = g_get_monotonic_time ();
+        if (now - last_us > 700000)
+          {
+            swipe_no++;
+            dump_idx = 0;
+          }
+        last_us = now;
+        g_autofree char *fn = g_strdup_printf ("%s/s%03lu-f%04lu-%ux%u.u16", dd,
+                                               swipe_no, dump_idx++,
+                                               (unsigned) elandev->frame_width,
+                                               (unsigned) elandev->frame_height);
+        int dfd = open (fn, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        FILE *df = dfd >= 0 ? fdopen (dfd, "wb") : NULL;
+
+        if (df)
+          {
+            if (fwrite (frame, sizeof (short), frame_size, df) != frame_size)
+              fp_warn ("short write to %s", fn);
+            fclose (df);
+          }
+        else if (dfd >= 0)
+          close (dfd);
+      }
+  }
+
   elandev->frames = g_slist_prepend (elandev->frames, frame);
   elandev->num_frames += 1;
   return 0;
@@ -326,17 +374,88 @@ elan_submit_image (FpImageDevice *dev)
 
   raw_frames = g_slist_nth (self->frames, ELAN_SKIP_LAST_FRAMES);
 
-  assembling_ctx.frame_width = self->frame_width;
-  assembling_ctx.frame_height = self->frame_height;
-  assembling_ctx.image_width = self->frame_width * 3 / 2;
-  g_slist_foreach (raw_frames, (GFunc) self->process_frame, &frames);
-  fpi_do_movement_estimation (&assembling_ctx, frames);
-  img = fpi_assemble_frames (&assembling_ctx, frames);
-  img->flags |= FPI_IMAGE_PARTIAL;
+  if (g_getenv ("ELAN_OLD_STITCH"))
+    {
+      assembling_ctx.frame_width = self->frame_width;
+      assembling_ctx.frame_height = self->frame_height;
+      assembling_ctx.image_width = self->frame_width * 3 / 2;
+      g_slist_foreach (raw_frames, (GFunc) self->process_frame, &frames);
+      fpi_do_movement_estimation (&assembling_ctx, frames);
+      img = fpi_assemble_frames (&assembling_ctx, frames);
+      img->flags |= FPI_IMAGE_PARTIAL;
+      g_slist_free_full (frames, g_free);
+    }
+  else
+    {
+      /* self->frames is newest-first; the stitcher wants chronological order */
+      guint n = g_slist_length (raw_frames);
+      unsigned short **arr = g_new0 (unsigned short *, MAX (n, 1));
+      struct elan_stitch_cfg cfg = {
+        .frame_width = self->frame_width,
+        .frame_height = self->frame_height,
+      };
+      guint i = 0;
 
-  g_slist_free_full (frames, g_free);
+      for (GSList *l = raw_frames; l; l = l->next, i++)
+        arr[n - 1 - i] = l->data;
+      img = elan_stitch_new (&cfg, arr, n, TRUE, 1);
+      g_free (arr);
+      if (img)
+        img->flags &= ~FPI_IMAGE_PARTIAL;
+
+      if (!img || img->width < ELAN_MIN_STRIP_WIDTH || img->height < ELAN_MIN_STRIP_HEIGHT)
+        {
+          fp_dbg ("stitched strip too small (%dx%d), asking for a longer swipe",
+                  img ? (int) img->width : 0, img ? (int) img->height : 0);
+          g_clear_object (&img);
+          fpi_image_device_retry_scan (dev, FP_DEVICE_RETRY_TOO_SHORT);
+          return;
+        }
+    }
 
   fpi_image_device_image_captured (dev, img);
+}
+
+/* Driver specific matching: SIFT-style local features (see elan_sift.c). */
+static GBytes *
+elan_extract_features (FpImageDevice *dev, FpImage *img, GError **error)
+{
+  g_autoptr(GBytes) unused = NULL;
+  ElanSift *s = elan_sift_extract (img->data, img->width, img->height);
+  GBytes *blob;
+
+  (void) unused;
+  if (!s || s->n < ELAN_MIN_FEATURES)
+    {
+      fp_dbg ("only %d features in strip, rejecting", s ? s->n : 0);
+      elan_sift_free (s);
+      *error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_TOO_SHORT,
+                                         "Not enough fingerprint detail, please swipe slower and longer");
+      return NULL;
+    }
+  fp_dbg ("strip %dx%d -> %d features", (int) img->width, (int) img->height, s->n);
+  blob = elan_sift_serialize (s);
+  elan_sift_free (s);
+  return blob;
+}
+
+static gint
+elan_match_features (FpImageDevice *dev, GBytes *enrolled, GBytes *probe)
+{
+  ElanSiftParams params;
+  gsize elen, plen;
+  const guint8 *ed = g_bytes_get_data (enrolled, &elen);
+  const guint8 *pd = g_bytes_get_data (probe, &plen);
+  ElanSift *a = elan_sift_deserialize (ed, elen);
+  ElanSift *b = elan_sift_deserialize (pd, plen);
+  gint score = 0;
+
+  elan_sift_params_default (&params);
+  if (a && b)
+    score = elan_sift_match (a, b, &params);
+  elan_sift_free (a);
+  elan_sift_free (b);
+  return score;
 }
 
 static void
@@ -568,7 +687,22 @@ capture_run_state (FpiSsm *ssm, FpDevice *dev)
         {
           /* XXX: The timeout is emulated incorrectly, resulting in a zero byte read. */
           if (fpi_device_emulation_mode_enabled (FP_DEVICE (self)))
+            {
+              fpi_ssm_mark_completed (ssm);
+              break;
+            }
+
+          /* Unexpected status byte. Log it (needed to find the root cause) and
+           * degrade gracefully instead of aborting the session: mid-swipe it
+           * just ends the swipe (capture_complete retries if too short); at
+           * the start of a swipe re-poll a few times first. */
+          g_warning ("elan: unexpected finger status 0x%02x (%s) after %d frames",
+                     self->last_read ? self->last_read[0] : 0,
+                     self->last_read ? "byte read" : "no data", self->num_frames);
+          if (self->num_frames > 0)
             fpi_ssm_mark_completed (ssm);
+          else if (++self->prescan_retries <= 3)
+            fpi_ssm_jump_to_state_delayed (ssm, CAPTURE_WAIT_FINGER, 30);
           else
             fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
         }
@@ -932,6 +1066,13 @@ dev_init (FpImageDevice *dev)
 
   self = FPI_DEVICE_ELAN (dev);
 
+  {
+    const char *t = g_getenv ("ELAN_MATCH_THRESHOLD");
+
+    if (t && atoi (t) > 0)
+      fpi_image_device_set_bz3_threshold (dev, atoi (t));
+  }
+
   /* common params */
   self->dev_type = fpi_device_get_driver_data (FP_DEVICE (dev));
   self->background = NULL;
@@ -1023,5 +1164,9 @@ fpi_device_elan_class_init (FpiDeviceElanClass *klass)
   img_class->deactivate = dev_deactivate;
   img_class->change_state = dev_change_state;
 
-  img_class->bz3_threshold = 24;
+  /* Score is the number of geometrically consistent SIFT matches */
+  img_class->bz3_threshold = 10;
+  img_class->extract_features = elan_extract_features;
+  img_class->match_features = elan_match_features;
+  dev_class->nr_enroll_stages = 10;
 }

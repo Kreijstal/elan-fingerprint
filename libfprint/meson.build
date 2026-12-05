@@ -15,6 +15,7 @@ libfprint_sources = [
 ]
 
 libfprint_private_sources = [
+    'elan_sift.c',
     'fpi-assembling.c',
     'fpi-byte-reader.c',
     'fpi-byte-writer.c',
@@ -36,6 +37,7 @@ libfprint_public_headers = [
 ]
 
 libfprint_private_headers = [
+    'elan_sift.h',
     'fpi-assembling.h',
     'fpi-byte-reader.h',
     'fpi-byte-utils.h',
