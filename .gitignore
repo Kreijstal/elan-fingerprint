@@ -1,3 +1,21 @@
 *.o
 *.swp
 _build
+
+# --- elan-fingerprint: local data and scratch (BIOMETRIC DATA, never commit) ---
+/build/
+/dataset/
+/sessions/
+elan-session-*/
+*.pgm
+*.u16
+*.min
+log.txt
+test-storage.variant
+enrolled.pgm
+finger.pgm
+verify.pgm
+run.out
+gui*.out
+__pycache__/
+*.pyc
