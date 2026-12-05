@@ -46,6 +46,34 @@
 void
 fpi_print_add_print (FpPrint *print, FpPrint *add)
 {
+  if (print->type == FPI_PRINT_RAW && add->type == FPI_PRINT_RAW)
+    {
+      /* Driver defined features: data is an "aay" with one blob per scan */
+      GVariantBuilder b;
+      gsize i, n;
+
+      g_variant_builder_init (&b, G_VARIANT_TYPE ("aay"));
+      n = print->data ? g_variant_n_children (print->data) : 0;
+      for (i = 0; i < n; i++)
+        {
+          /* add_value takes its own reference; drop ours (was leaked before) */
+          g_autoptr(GVariant) child = g_variant_get_child_value (print->data, i);
+
+          g_variant_builder_add_value (&b, child);
+        }
+      n = add->data ? g_variant_n_children (add->data) : 0;
+      for (i = 0; i < n; i++)
+        {
+          g_autoptr(GVariant) child = g_variant_get_child_value (add->data, i);
+
+          g_variant_builder_add_value (&b, child);
+        }
+      g_clear_pointer (&print->data, g_variant_unref);
+      print->data = g_variant_ref_sink (g_variant_builder_end (&b));
+      g_object_notify (G_OBJECT (print), "fpi-data");
+      return;
+    }
+
   g_return_if_fail (print->type == FPI_PRINT_NBIS);
   g_return_if_fail (add->type == FPI_PRINT_NBIS);
 

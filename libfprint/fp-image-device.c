@@ -123,9 +123,25 @@ fp_image_device_start_capture_action (FpDevice *device)
     {
       FpPrint *enroll_print = NULL;
 
+      FpImageDeviceClass *cls = FP_IMAGE_DEVICE_GET_CLASS (self);
+
       fpi_device_get_enroll_data (device, &enroll_print);
       g_object_get (enroll_print, "fpi-type", &print_type, NULL);
-      if (print_type != FPI_PRINT_NBIS)
+      if (cls->extract_features)
+        {
+          if (print_type != FPI_PRINT_RAW)
+            {
+              GVariantBuilder b;
+              GVariant *empty;
+
+              fpi_print_set_type (enroll_print, FPI_PRINT_RAW);
+              g_variant_builder_init (&b, G_VARIANT_TYPE ("aay"));
+              empty = g_variant_ref_sink (g_variant_builder_end (&b));
+              g_object_set (enroll_print, "fpi-data", empty, NULL);
+              g_variant_unref (empty);
+            }
+        }
+      else if (print_type != FPI_PRINT_NBIS)
         fpi_print_set_type (enroll_print, FPI_PRINT_NBIS);
     }
 

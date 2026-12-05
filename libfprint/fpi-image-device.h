@@ -81,6 +81,11 @@ typedef enum {
  *   (use this instead of the #FpDeviceClass close vfunc)
  * @activate: Start image capture and finger detection
  * @deactivate: Stop image capture and finger detection
+ * @extract_features: Optional. Replace NBIS minutiae with driver specific
+ *   features. Returns a serialized blob stored in a #FPI_PRINT_RAW print.
+ * @match_features: Optional, required if @extract_features is set. Returns a
+ *   match score of the probe blob against one enrolled blob; a score >=
+ *   @bz3_threshold counts as a match.
  * @change_state: Notification about the current device state (i.e. waiting for
  *   finger or image capture). Implementing this is optional, it can e.g. be
  *   used to flash an LED when waiting for a finger.
@@ -114,6 +119,13 @@ struct _FpImageDeviceClass
   void          (*change_state) (FpImageDevice      *dev,
                                  FpiImageDeviceState state);
   void          (*deactivate)   (FpImageDevice *dev);
+
+  GBytes *      (*extract_features) (FpImageDevice *dev,
+                                     FpImage       *image,
+                                     GError       **error);
+  gint          (*match_features)   (FpImageDevice *dev,
+                                     GBytes        *enrolled,
+                                     GBytes        *probe);
 };
 
 void fpi_image_device_set_bz3_threshold (FpImageDevice *self,

@@ -238,48 +238,87 @@ fp_image_device_maybe_complete_action (FpImageDevice *self, GError *error)
     }
 }
 
-static void
-fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, gpointer user_data)
+/* Match a freshly scanned print against an enrolled template. */
+static FpiMatchResult
+fpi_image_device_match_print (FpImageDevice *self,
+                              FpPrint       *template,
+                              FpPrint       *print,
+                              GError       **error)
 {
-  g_autoptr(FpImage) image = FP_IMAGE (source_object);
-  g_autoptr(FpPrint) print = NULL;
-  GError *error = NULL;
-  FpImageDevice *self = FP_IMAGE_DEVICE (user_data);
-  FpDevice *device = FP_DEVICE (self);
-  FpImageDevicePrivate *priv;
-  FpiDeviceAction action;
+  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
+  FpImageDeviceClass *cls = FP_IMAGE_DEVICE_GET_CLASS (self);
+  FpiPrintType ttype, ptype;
+  GVariant *tdata = NULL, *pdata = NULL;
+  gint best = 0;
+  gsize i, n;
 
-  /* Note: We rely on the device to not disappear during an operation. */
-  priv = fp_image_device_get_instance_private (FP_IMAGE_DEVICE (device));
-  priv->minutiae_scan_active = FALSE;
+  if (!cls->match_features)
+    return fpi_print_bz3_match (template, print, priv->bz3_threshold, error);
 
-  if (!fp_image_detect_minutiae_finish (image, res, &error))
+  g_object_get (template, "fpi-type", &ttype, "fpi-data", &tdata, NULL);
+  g_object_get (print, "fpi-type", &ptype, "fpi-data", &pdata, NULL);
+  if (ttype != FPI_PRINT_RAW || ptype != FPI_PRINT_RAW || !tdata || !pdata ||
+      g_variant_n_children (pdata) != 1)
     {
-      /* Cancel operation . */
-      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-        {
-          fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
-          fpi_image_device_deactivate (self, TRUE);
-          return;
-        }
-
-      /* Replace error with a retry condition. */
-      g_warning ("Failed to detect minutiae: %s", error->message);
-      g_clear_pointer (&error, g_error_free);
-
-      error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL, "Minutiae detection failed, please retry");
+      *error = fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
+                                         "Print was not enrolled with this matcher, please re-enroll");
+      g_clear_pointer (&tdata, g_variant_unref);
+      g_clear_pointer (&pdata, g_variant_unref);
+      return FPI_MATCH_ERROR;
     }
 
+  {
+    g_autoptr(GVariant) pc = g_variant_get_child_value (pdata, 0);
+    gsize plen;
+    gconstpointer pbytes = g_variant_get_fixed_array (pc, &plen, 1);
+    g_autoptr(GBytes) probe = g_bytes_new (pbytes, plen);
+
+    n = g_variant_n_children (tdata);
+    for (i = 0; i < n; i++)
+      {
+        g_autoptr(GVariant) tc = g_variant_get_child_value (tdata, i);
+        gsize tlen;
+        gconstpointer tbytes = g_variant_get_fixed_array (tc, &tlen, 1);
+        g_autoptr(GBytes) enrolled = g_bytes_new (tbytes, tlen);
+        gint score = cls->match_features (self, enrolled, probe);
+
+        if (score > best)
+          best = score;
+      }
+  }
+  fp_dbg ("feature match: best score %d / threshold %d over %" G_GSIZE_FORMAT " enrolled scans",
+          best, priv->bz3_threshold, n);
+  g_clear_pointer (&tdata, g_variant_unref);
+  g_clear_pointer (&pdata, g_variant_unref);
+
+  return best >= priv->bz3_threshold ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL;
+}
+
+/* Common post-extraction handling. Takes ownership of @print (may be NULL)
+ * and @error. @image stays owned by the caller. */
+static void
+fpi_image_device_handle_result (FpImageDevice *self,
+                                FpImage       *image,
+                                FpPrint       *print_in,
+                                GError        *error)
+{
+  g_autoptr(FpPrint) print = print_in;
+  FpDevice *device = FP_DEVICE (self);
+  FpImageDevicePrivate *priv;
+  FpImageDeviceClass *cls = FP_IMAGE_DEVICE_GET_CLASS (self);
+  FpiDeviceAction action;
+
+  priv = fp_image_device_get_instance_private (FP_IMAGE_DEVICE (device));
   action = fpi_device_get_current_action (device);
 
   if (action == FPI_DEVICE_ACTION_CAPTURE)
     {
-      priv->capture_image = g_steal_pointer (&image);
+      priv->capture_image = g_object_ref (image);
       fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
       return;
     }
 
-  if (!error)
+  if (!error && !print && !cls->extract_features)
     {
       print = fp_print_new (device);
       fpi_print_set_type (print, FPI_PRINT_NBIS);
@@ -329,11 +368,21 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
       FpPrint *result = NULL;
 
       fpi_device_get_identify_data (device, &templates);
-      for (i = 0; !error && i < templates->len; i++)
+      for (i = 0; !error && print && i < templates->len; i++)
         {
           FpPrint *template = g_ptr_array_index (templates, i);
 
-          if (fpi_print_bz3_match (template, print, priv->bz3_threshold, &error) == FPI_MATCH_SUCCESS)
+          if (cls->match_features)
+            {
+              /* A stale (e.g. NBIS) template must not abort the whole identify */
+              FpiPrintType tt;
+
+              g_object_get (template, "fpi-type", &tt, NULL);
+              if (tt != FPI_PRINT_RAW)
+                continue;
+            }
+
+          if (fpi_image_device_match_print (self, template, print, &error) == FPI_MATCH_SUCCESS)
             {
               result = template;
               break;
@@ -355,6 +404,105 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
        *      device again). */
       g_assert_not_reached ();
     }
+}
+
+static void
+fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, gpointer user_data)
+{
+  g_autoptr(FpImage) image = FP_IMAGE (source_object);
+  GError *error = NULL;
+  FpImageDevice *self = FP_IMAGE_DEVICE (user_data);
+  FpDevice *device = FP_DEVICE (self);
+  FpImageDevicePrivate *priv;
+
+  /* Note: We rely on the device to not disappear during an operation. */
+  priv = fp_image_device_get_instance_private (FP_IMAGE_DEVICE (device));
+  priv->minutiae_scan_active = FALSE;
+
+  if (!fp_image_detect_minutiae_finish (image, res, &error))
+    {
+      /* Cancel operation . */
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        {
+          fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
+          fpi_image_device_deactivate (self, TRUE);
+          return;
+        }
+
+      /* Replace error with a retry condition. */
+      g_warning ("Failed to detect minutiae: %s", error->message);
+      g_clear_pointer (&error, g_error_free);
+
+      error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL, "Minutiae detection failed, please retry");
+    }
+
+  fpi_image_device_handle_result (self, image, NULL, error);
+}
+
+/* Driver specific feature extraction (no NBIS). Runs from an idle callback so
+ * the driver's capture state machine has unwound, like the async NBIS path. */
+typedef struct
+{
+  FpImageDevice *self;
+  FpImage       *image;
+} FeatureJob;
+
+static gboolean
+fpi_image_device_features_idle (gpointer user_data)
+{
+  FeatureJob *job = user_data;
+  g_autoptr(FpImageDevice) self = job->self;
+  g_autoptr(FpImage) image = job->image;
+  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
+  FpImageDeviceClass *cls = FP_IMAGE_DEVICE_GET_CLASS (self);
+  FpDevice *device = FP_DEVICE (self);
+  g_autoptr(FpPrint) print = NULL;
+  GError *error = NULL;
+
+  g_free (job);
+  priv->minutiae_scan_active = FALSE;
+
+  if (g_cancellable_set_error_if_cancelled (fpi_device_get_cancellable (device), &error))
+    {
+      fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
+      fpi_image_device_deactivate (self, TRUE);
+      return G_SOURCE_REMOVE;
+    }
+
+  if (fpi_device_get_current_action (device) != FPI_DEVICE_ACTION_CAPTURE)
+    {
+      g_autoptr(GBytes) blob = cls->extract_features (self, image, &error);
+
+      if (blob)
+        {
+          GVariantBuilder b;
+          GVariant *data;
+
+          g_variant_builder_init (&b, G_VARIANT_TYPE ("aay"));
+          g_variant_builder_add_value (&b,
+                                       g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                                                  g_bytes_get_data (blob, NULL),
+                                                                  g_bytes_get_size (blob), 1));
+          data = g_variant_ref_sink (g_variant_builder_end (&b));
+          print = fp_print_new (device);
+          fpi_print_set_type (print, FPI_PRINT_RAW);
+          g_object_set (print, "fpi-data", data, NULL);
+          g_variant_unref (data);
+        }
+      else if (!error)
+        {
+          error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL, "Feature extraction failed, please retry");
+        }
+      else if (error->domain != FP_DEVICE_RETRY)
+        {
+          fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
+          fpi_image_device_deactivate (self, TRUE);
+          return G_SOURCE_REMOVE;
+        }
+    }
+
+  fpi_image_device_handle_result (self, image, g_steal_pointer (&print), error);
+  return G_SOURCE_REMOVE;
 }
 
 /*********************************************************/
@@ -483,12 +631,23 @@ fpi_image_device_image_captured (FpImageDevice *self, FpImage *image)
 
   priv->minutiae_scan_active = TRUE;
 
-  /* XXX: We also detect minutiae in capture mode, we solely do this
-   *      to normalize the image which will happen as a by-product. */
-  fp_image_detect_minutiae (image,
-                            fpi_device_get_cancellable (FP_DEVICE (self)),
-                            fpi_image_device_minutiae_detected,
-                            self);
+  if (FP_IMAGE_DEVICE_GET_CLASS (self)->extract_features)
+    {
+      FeatureJob *job = g_new0 (FeatureJob, 1);
+
+      job->self = g_object_ref (self);
+      job->image = image;
+      g_idle_add (fpi_image_device_features_idle, job);
+    }
+  else
+    {
+      /* XXX: We also detect minutiae in capture mode, we solely do this
+       *      to normalize the image which will happen as a by-product. */
+      fp_image_detect_minutiae (image,
+                                fpi_device_get_cancellable (FP_DEVICE (self)),
+                                fpi_image_device_minutiae_detected,
+                                self);
+    }
 
   /* XXX: This is wrong if we add support for raw capture mode. */
   fp_image_device_change_state (self, FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF);
