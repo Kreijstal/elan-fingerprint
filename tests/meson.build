@@ -470,3 +470,31 @@ if valgrind.found() and libfprint_sanitizers.length() == 0
             'LIBFPRINT_TEST_WRAPPER=' + ' '.join(libfprint_wrapper),
         ])
 endif
+
+# Dev tool: replay recorded ELAN frames through stitcher + NBIS
+executable('elan-replay',
+    '../tools/elan_replay.c',
+    dependencies: libfprint_private_dep,
+    link_with: libfprint_drivers,
+    include_directories: include_directories('../libfprint'),
+    install: false)
+
+executable('elan-sift-eval',
+    '../tools/elan_sift_eval.c',
+    dependencies: libfprint_private_dep,
+    include_directories: include_directories('../libfprint'),
+    install: false)
+
+executable('elan-dump-strips',
+    '../tools/elan_dump_strips.c',
+    dependencies: libfprint_private_dep,
+    link_with: libfprint_drivers,
+    include_directories: include_directories('../libfprint'),
+    install: false)
+
+executable('elan-enroll-sim',
+    '../tools/elan_enroll_sim.c',
+    dependencies: libfprint_private_dep,
+    link_with: libfprint_drivers,
+    include_directories: include_directories('../libfprint'),
+    install: false)
